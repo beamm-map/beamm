@@ -79,3 +79,60 @@ def generate_metrics(mean, sigma_2, y_test, y_train):
     )
 
     return {"msll": msll.item(), "rmse": rmse.item(), "coverage_68": coverage_68, "coverage_95": coverage_95}
+
+
+class Normalizer:
+    """
+    Isotropic normalization used by BEAMM: positions are divided by one length and the field is shifted by one offset
+    per component and divided by one scale. A single scale for all three components keeps B = -grad(phi) curl-free in
+    physical units.
+    """
+
+    def __init__(self, length: float, field_scale: float, field_offset=None) -> None:
+        """
+        :param length: positions are divided by this length (m)
+        :param field_scale: the field is divided by this scale (uT)
+        :param field_offset: 3 values subtracted from the field; None means it is set from the first batch with `fit`
+        """
+        self.length = float(length)
+        self.field_scale = float(field_scale)
+        self.field_offset = None if field_offset is None else np.asarray(field_offset, dtype=float)
+
+    def fit(self, y: torch.Tensor) -> None:
+        """
+        Set the field offset to the mean of the given batch if it has not been set yet.
+
+        :param y: [N,3] field in uT
+        """
+        if self.field_offset is None:
+            self.field_offset = y.detach().mean(dim=0).cpu().numpy().astype(float)
+
+    def x(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        :param x: [N,3] positions in m
+        :return: normalized positions
+        """
+        return x.detach() / self.length
+
+    def y(self, y: torch.Tensor) -> torch.Tensor:
+        """
+        :param y: [N,3] field in uT
+        :return: normalized field
+        """
+        offset = torch.as_tensor(self.field_offset, dtype=y.dtype, device=y.device)
+        return (y.detach() - offset) / self.field_scale
+
+    def mean(self, mean: torch.Tensor) -> torch.Tensor:
+        """
+        :param mean: [N,3] normalized field
+        :return: field in uT
+        """
+        offset = torch.as_tensor(self.field_offset, dtype=mean.dtype, device=mean.device)
+        return mean * self.field_scale + offset
+
+    def std(self, std: torch.Tensor) -> torch.Tensor:
+        """
+        :param std: [N,3] normalized standard deviation
+        :return: standard deviation in uT
+        """
+        return std * self.field_scale

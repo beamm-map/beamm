@@ -1,12 +1,16 @@
+import io
 import os
-from .kbnn import BayesianLinear, backward
-import numpy as np
+import tomllib
+import warnings
+from contextlib import redirect_stdout
+
 import hamiltorch
+import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import warnings
-import tomllib
+
+from . import fast
+from .utils import Normalizer
 
 local_config = "config.toml"
 
@@ -21,28 +25,31 @@ else:
 with open(config_path, "rb") as file:
     config = tomllib.load(file)
 
-KBNN_NOISE_MULT = config["params"]["kbnn_noise_mult"]
-PHI_NOISE_FLOOR = config["params"]["phi_noise_floor"]
-KBNN_EPOCHS = config["params"]["kbnn_epochs"]
-KBNN_SUBSAMPLE = config["params"]["kbnn_subsample"]
-
-SIGMA_HMC_BEAMM = config["params"]["sigma_hmc_beamm"]
-PRIOR_VAR_SCALE = config["params"]["prior_var_scale"]
-PRIOR_VAR_FLOOR = 0.2 * SIGMA_HMC_BEAMM
-SIGMA_1D = config["params"]["sigma_1d"]
-
 HIDDEN = config["params"]["hidden"]
+
+NORM_LENGTH = config["params"]["norm_length"]
+NORM_FIELD_SCALE = config["params"]["norm_field_scale"]
+NOISE_VAR = config["params"]["noise_var"]
+
 ADAM_LR = config["params"]["adam_lr"]
 ADAM_STEPS = config["params"]["adam_steps"]
+SIGMA_1D = config["params"]["sigma_1d"]
 
-NUTS_SAMPLES_BEAMM = config["params"]["nuts_samples_beamm"]
-NUTS_BURN_BEAMM = config["params"]["nuts_burn_beamm"]
-NUTS_STEP_BEAMM = config["params"]["nuts_step_beamm"]
+PRIOR_VAR_SCALE = config["params"]["prior_var_scale"]
+PRIOR_VAR_FLOOR_FACTOR = config["params"]["prior_var_floor_factor"]
+
+N_CHAINS = config["params"]["n_chains"]
+DRAWS_PER_CHAIN = config["params"]["draws_per_chain"]
+NUTS_BURN = config["params"]["nuts_burn"]
+NUTS_STEP_COLD = config["params"]["nuts_step_cold"]
 NUTS_STEP_REFRESH = config["params"]["nuts_step_refresh"]
-NUTS_STEPS_PER_SAMPLE_BEAMM = config["params"]["nuts_steps_per_sample_beamm"]
-NUTS_ACCEPT_BEAMM = config["params"]["nuts_accept_beamm"]
+NUTS_STEPS_PER_SAMPLE = config["params"]["nuts_steps_per_sample"]
+NUTS_ACCEPT = config["params"]["nuts_accept"]
 
-N_EFF_THRESHOLD = config["params"]["n_eff_threshold"]
+REPLAY_SIZE = config["params"]["replay_size"]
+REPLAY_CELL = config["params"]["replay_cell"]
+
+BATCH_DRAWS = config["params"]["batch_draws"]
 
 
 class ScalarPotNet(nn.Module):
@@ -64,413 +71,159 @@ class ScalarPotNet(nn.Module):
         return self.net(x)
 
 
-def _prepare_local_targets(
-    X: torch.Tensor, Y: torch.Tensor, sigma: float, noise_floor: float, noise_mult: float, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Segment delta-phi targets and per-segment noise
-
-    :param X: [N,3]  (x,y,z) positions
-    :param Y: [N,3]  (Bx,By,Bz) magnetic field vectors
-    :param sigma: float, measurement noise stddev for B
-    :param noise_floor: float, minimum delta-phi noise
-    :param noise_mult: float, multiplier for delta-phi noise
-
-    :return X_s: [M,3] sorted positions (segment endpoints)
-    :return d_phi: [M-1] delta-phi values for each segment
-    :return d_phi_noise: [M-1] noise variance for each segment
+def random_params(device: torch.device, hidden: int = HIDDEN) -> torch.Tensor:
     """
-    sort_idx = X[:, 0].argsort()
-    X_s = X[sort_idx]
-    Y_s = Y[sort_idx]
-    dx = X_s[1:] - X_s[:-1]
-    B_avg = 0.5 * (Y_s[1:] + Y_s[:-1])
-    d_phi = torch.sum(B_avg * dx, dim=1)
-    d_phi_noise = (torch.norm(dx, dim=1) * 0.5) ** 2 * noise_mult * sigma**2 + noise_floor
-    return X_s, d_phi, d_phi_noise
-
-
-def _kbnn_diag_var_flat(kbnn_model) -> torch.Tensor:
+    :param device: device of the returned tensor
+    :param hidden: width of the hidden layers
+    :return: [P] flat parameters of a randomly initialized ScalarPotNet, in the order [W1, b1, W2, b2, W3, b3]
     """
-    Flatten KBNN diagonal variance in ScalarPotNet parameter order: [W1,b1,W2,b2,W3,b3].
-    BayesianLinear.cov_weights shape: [out, in+1]  (col 0 = bias, cols 1: = weights)
+    return torch.cat([p.detach().flatten() for p in ScalarPotNet(hidden).to(device).parameters()])
 
-    :param kbnn_model: nn.Sequential of BayesianLinear layers
-    :return flat_var: [num_params] flattened variance vector
+
+def fanin_variance(noise_var: float, hidden: int = HIDDEN) -> torch.Tensor:
     """
-    var_parts = []
-    for layer in kbnn_model:
-        if not isinstance(layer, BayesianLinear):
-            continue
-        cov = layer.cov_weights.detach()
-        var_parts.append(cov[:, 1:].reshape(-1))  # weight var
-        var_parts.append(cov[:, 0].reshape(-1))  # bias var
-    return torch.cat(var_parts)
+    Fan-in scaled prior variance: 0.5 / fan_in for every weight and bias of a layer (the initial variance of a
+    Kalman BNN layer), times PRIOR_VAR_SCALE and floored at PRIOR_VAR_FLOOR_FACTOR * noise_var.
 
-
-def _load_params(model: nn.Module, params: torch.Tensor) -> None:
+    :param noise_var: observation noise variance in normalized units
+    :param hidden: width of the hidden layers
+    :return: [P] prior variance in the order [W1, b1, W2, b2, W3, b3]
     """
-    Assign a flat parameter vector to the model's parameters in order. The input params is a 1D tensor containing
-    all parameters concatenated.
+    parts = []
+    for fan_in, fan_out in [(3, hidden), (hidden, hidden), (hidden, 1)]:
+        parts.append(torch.full((fan_in * fan_out + fan_out,), 0.5 / fan_in))
+    return (torch.cat(parts) * PRIOR_VAR_SCALE).clamp_min(PRIOR_VAR_FLOOR_FACTOR * noise_var)
 
-    :param model: nn.Module whose parameters will be updated
-    :param params: 1D tensor of parameters to load into the model
+
+def fit_map(theta: torch.Tensor, X: torch.Tensor, Y: torch.Tensor, n_chains: int, steps: int = ADAM_STEPS):
     """
-    offset = 0
-    for p in model.parameters():
-        n = p.numel()
-        p.data.copy_(params[offset : offset + n].view(p.shape))
-        offset += n
+    Adam MAP fit of all chains at once, each chain starting from its own parameters. The fit is only used as the
+    NUTS start point and the prior mean, so it is not run to convergence.
 
-
-@torch.enable_grad()
-def _grad_phi(model, x: torch.Tensor) -> torch.Tensor:
+    :param theta: [C*P] flat start parameters of C chains
+    :param X: [N,3] normalized positions
+    :param Y: [N,3] normalized field
+    :param n_chains: C, the number of chains
+    :param steps: number of Adam steps
+    :return: [C*P] flat MAP parameters
     """
-    Gradient of the scalar potential phi with respect to input x, which gives the magnetic field B = -grad(phi).
-
-    :param model: ScalarPotNet model
-    :param x: [N,3] input positions
-    :return B: [N,3] magnetic field vectors at positions x
-    """
-    x_req = x.detach().requires_grad_(True)
-    phi = model(x_req)
-    B = -torch.autograd.grad(phi, x_req, grad_outputs=torch.ones_like(phi))[0]
-    return B.detach()
+    theta = theta.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam([theta], lr=ADAM_LR)
+    for _ in range(steps):
+        opt.zero_grad()
+        fast.map_loss(theta, X, Y, n_chains, HIDDEN, SIGMA_1D).backward()
+        opt.step()
+    return theta.detach()
 
 
-def _l2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def run_nuts(energy: callable, init: torch.Tensor, n_draws: int, burn: int, step_size: float, steps_per_sample: int):
     """
-    :return: Compute the L2 norm squared between two tensors a and b.
+    No-U-Turn sampler of hamiltorch. hamiltorch returns the initial point followed by the states after the burn-in
+    (which adapts the step size), so the initial point is dropped and exactly n_draws draws are kept.
+
+    :param energy: function of the flat parameters that returns the negative log posterior
+    :param init: flat start parameters
+    :param n_draws: number of draws kept after the burn-in
+    :param burn: number of burn-in (step-size adaptation) steps
+    :param step_size: initial step size
+    :param steps_per_sample: leapfrog steps per sample
+    :return: [n_draws, dim] valid draws, or None when fewer than 5 draws are valid
     """
-    return ((a - b) ** 2).sum()
+    with redirect_stdout(io.StringIO()):
+        samples = hamiltorch.sample(
+            log_prob_func=lambda p: -energy(p),
+            params_init=init.clone().detach().requires_grad_(True),
+            num_samples=n_draws + burn + 1,
+            step_size=step_size,
+            num_steps_per_sample=steps_per_sample,
+            burn=burn,
+            sampler=hamiltorch.Sampler.HMC_NUTS,
+            desired_accept_rate=NUTS_ACCEPT,
+            integrator=hamiltorch.Integrator.IMPLICIT,
+        )
+    draws = torch.stack(samples[1:]).detach()
+    valid = ~torch.isnan(draws).any(dim=1)
+    if valid.sum() < 5:
+        return None
+    return draws[valid]
 
 
 class BEAMMMapper:
     """
-    Bayesian Expandable Ambient Magnetic Mapping (BEAMM) class for mapping magnetic fields using a Bayesian approach.
-    It maintains a set of particles representing the posterior distribution over model parameters, updates the prior
-    using observed data, and performs importance reweighting and resampling to refine the particle set. The class
-    also provides methods for making predictions at new locations based on the current particle set.
+    BEAMM: a single fit on all of the data, with no continual learning. One network is fitted by Adam to get
+    a MAP estimate, which is the NUTS start point and the centre of a fan-in scaled Gaussian prior. A single NUTS chain
+    then draws `n_draws` samples after the burn-in, and the draws are the particles of the posterior.
+
+    Like `OnlineBEAMM`, which does continual learning, it takes and returns physical units and uses the same isotropic normalization.
     """
 
-    def __init__(self, device: torch.device, logger=None) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        noise_var: float = NOISE_VAR,
+        length: float = NORM_LENGTH,
+        field_scale: float = NORM_FIELD_SCALE,
+        field_offset=None,
+        n_draws: int = BATCH_DRAWS,
+        burn: int = NUTS_BURN,
+    ) -> None:
+        """
+        :param device: torch device the model runs on
+        :param noise_var: sensor noise variance in the units of the field squared (uT^2)
+        :param length: positions are divided by this length (m)
+        :param field_scale: the field is divided by this scale (uT)
+        :param field_offset: 3 values subtracted from the field; None uses the mean of the training field
+        :param n_draws: number of NUTS draws kept after the burn-in
+        :param burn: number of burn-in (step-size adaptation) steps
+        """
         self.device = device
-        self.logger = logger
-        self.model = ScalarPotNet(HIDDEN).to(device)
+        self.norm = Normalizer(length, field_scale, field_offset)
+        self.noise_var = float(noise_var) / float(field_scale) ** 2
+        self.n_draws = n_draws
+        self.burn = burn
+        self.theta_map = None
         self.particles = None
-        self.log_weights = None
-        self.prior_mean = None
-        self.prior_var = None
 
-    def update_prior(self, xd_all: torch.Tensor, yd_all: torch.Tensor):
+    def fit(self, X: torch.Tensor, Y: torch.Tensor) -> "BEAMMMapper":
         """
-        Update the prior distribution of the model parameters using the provided training data (xd_all, yd_all).
-        This method performs an Adam optimization to find the MAP estimate of the model parameters and then uses
-        a KBNN to estimate the prior variance of the parameters based on the training data.
+        Fit the model to all of the training data. The network start is drawn from the torch random state, so call
+        `torch.manual_seed` first to make a run repeatable.
 
-        :param xd_all: [N,3] tensor of input positions (x,y,z)
-        :param yd_all: [N,3] tensor of observed magnetic field vectors (Bx,By,Bz)
-
-        :return: Updates self.prior_mean and self.prior_var with the estimated mean and variance of the model parameters.
-
+        :param X: [N,3] training positions in m
+        :param Y: [N,3] training field in uT
+        :return: the fitted model
         """
+        self.norm.fit(Y)
+        xn, yn = self.norm.x(X), self.norm.y(Y)
 
-        opt = torch.optim.Adam(self.model.parameters(), lr=ADAM_LR)
+        self.theta_map = fit_map(random_params(self.device), xn, yn, 1)
+        mu = self.theta_map.reshape(1, -1)
+        var = fanin_variance(self.noise_var).to(self.device).reshape(1, -1)
+        energy = fast.neg_log_post(self.noise_var, xn, yn, mu, var, 1, HIDDEN)
+        draws = run_nuts(energy, self.theta_map, self.n_draws, self.burn, NUTS_STEP_COLD, NUTS_STEPS_PER_SAMPLE)
+        if draws is None:
+            raise RuntimeError("NUTS produced too few valid draws")
+        self.particles = draws
+        return self
 
-        for _ in range(ADAM_STEPS):
-            opt.zero_grad()
-            x_req = xd_all.detach().requires_grad_(True)
-            phi = self.model(x_req)
-            B = -torch.autograd.grad(phi, x_req, grad_outputs=torch.ones_like(phi), create_graph=True)[0]
-            loss = ((B - yd_all) ** 2).mean() / (2 * SIGMA_1D)
-            loss.backward()
-            opt.step()
-
-        self.prior_mean = torch.cat([p.detach().flatten() for p in self.model.parameters()])
-
-        kbnn = nn.Sequential(
-            BayesianLinear(3, HIDDEN),
-            BayesianLinear(HIDDEN, HIDDEN),
-            BayesianLinear(HIDDEN, 1),
-        ).to(self.device)
-
-        for kl, dl in zip(kbnn, [self.model.net[0], self.model.net[2], self.model.net[4]]):
-            kl.weight.data.copy_(dl.weight.data)
-            kl.bias.data.copy_(dl.bias.data)
-
-        X_s, d_phi, d_phi_noise = _prepare_local_targets(
-            xd_all,
-            yd_all,
-            sigma=SIGMA_1D,
-            noise_floor=PHI_NOISE_FLOOR,
-            noise_mult=KBNN_NOISE_MULT,
-            device=self.device,
-        )
-        num_segments = X_s.shape[0] - 1
-        n_sub = min(KBNN_SUBSAMPLE, num_segments)
-
-        for ep in range(KBNN_EPOCHS):
-            order = torch.randperm(num_segments, device=self.device)[:n_sub]
-            for k in order:
-                backward(
-                    kbnn,
-                    X_s[k + 1],  # single input point
-                    d_phi[k : k + 1],  # scalar delta-phi target
-                    measurement_noise=float(d_phi_noise[k]),
-                    activation="softplus",
-                )
-
-        raw_var = _kbnn_diag_var_flat(kbnn)
-        self.prior_var = (raw_var * PRIOR_VAR_SCALE).clamp_min(PRIOR_VAR_FLOOR)
-
-    def importance_reweight(self, xd_new: torch.Tensor, yd_new: torch.Tensor):
+    def predict(self, Xt: torch.Tensor, noisy: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """
-        The SMC importance reweighting step. Given new data (xd_new, yd_new), this method updates
-        the log weights of the particles based on the likelihood of the new data under each particle's
-        parameters. If a particle's parameters lead to NaN or infinite likelihood, its log weight is
-        set to a large negative value to effectively remove it from consideration.
+        Mean and standard deviation of the draws at Xt, in physical units.
 
-        :param xd_new: [M,3] tensor of new input positions (x,y,z)
-        :param yd_new: [M,3] tensor of new observed magnetic field vectors (Bx,By,Bz)
-
-
-        :return: Updates self.log_weights with the new log weights for each particle.
+        :param Xt: [K,3] tensor of target positions in m
+        :param noisy: if True, the sensor noise variance is added to the variance of the field
+        :return mean: [K,3] array of predicted mean field in uT
+        :return std: [K,3] array of predicted standard deviation in uT
         """
-        if self.particles is None:
-            return
+        mean, var = fast.predict(self.particles, self.norm.x(Xt), len(self.particles), HIDDEN)
+        if noisy:
+            var = var + self.noise_var
+        return self.norm.mean(mean).cpu().numpy(), self.norm.std(var.sqrt()).cpu().numpy()
 
-        model_eval = ScalarPotNet(HIDDEN).to(self.device)
-
-        for i, p in enumerate(self.particles):
-            if torch.isnan(p).any():
-                self.log_weights[i] = -50.0
-                continue
-
-            _load_params(model_eval, p)
-            B = _grad_phi(model_eval, xd_new)
-            err = _l2(B, yd_new)
-
-            if torch.isnan(err) or torch.isinf(err):
-                self.log_weights[i] = -50.0
-                continue
-
-            log_lik = -err.clamp(max=1e4) / (2 * SIGMA_HMC_BEAMM)
-            self.log_weights[i] += log_lik
-
-        self.log_weights -= self.log_weights.max()
-        self.log_weights = torch.nan_to_num(self.log_weights, nan=-50.0)
-        self.log_weights = torch.clamp(self.log_weights, min=-50.0)
-
-    def compute_neff(self) -> float:
+    def curl_residual(self, Xt: torch.Tensor, n_points: int = 1000) -> float:
         """
-        Computes the effective sample size (N_eff) of the particle set based on the current log weights.
-        :return N_eff: float, the effective number of particles, calculated as 1 / sum(w^2)
+        :param Xt: [K,3] tensor of positions in m
+        :param n_points: number of random positions used for the median
+        :return: median |curl B| / ||grad B||_F of the draw-mean field; zero up to float error for this model
         """
-        if self.log_weights is None:
-            return 0.0
-        w = torch.softmax(self.log_weights, dim=0)
-        return (1.0 / (w.pow(2).sum() + 1e-12)).item()
-
-    def resample(self):
-        """
-        Resamples the particles based on their current log weights. This method uses multinomial resampling to
-        select particles according to their weights, effectively focusing on the more probable particles and
-        discarding those with low weights. After resampling, the log weights are reset to zero for all particles.
-        """
-
-        w = torch.softmax(self.log_weights, dim=0)
-        idx = torch.multinomial(w, len(w), replacement=True)
-        self.particles = self.particles[idx]
-        self.log_weights = torch.zeros_like(self.log_weights)
-
-    def _make_neg_log_post(self, xd_all: torch.Tensor, yd_all: torch.Tensor) -> callable:
-        """Shared closure for cold_start and nuts_refresh. Returns a function that computes the negative log
-        posterior for given parameters.
-
-        :param xd_all: [N,3] tensor of input positions (x,y,z)
-        :param yd_all: [N,3] tensor of observed magnetic field vectors (Bx,By,By)
-        :return: function that computes the negative log posterior for given parameters
-        """
-        shapes = [p.shape for p in self.model.parameters()]
-        sizes = [p.numel() for p in self.model.parameters()]
-        x_fixed = xd_all.detach().clone()
-        y_fixed = yd_all.detach().clone()
-        prior_mean_snap = self.prior_mean.detach().clone()
-        prior_var_snap = self.prior_var.detach().clone()
-
-        def neg_log_post(params):
-            """
-            Compute the negative log posterior for the given flat parameter vector.
-            """
-            if torch.isnan(params).any():
-                return torch.tensor(float("inf"), device=self.device, requires_grad=True)
-
-            parts = torch.split(params, sizes)
-            rebuilt = [p.view(s) for p, s in zip(parts, shapes)]
-
-            x_inp = x_fixed.clone().requires_grad_(True)
-            h = F.softplus(F.linear(x_inp, rebuilt[0], rebuilt[1]))
-            h = F.softplus(F.linear(h, rebuilt[2], rebuilt[3]))
-            phi = F.linear(h, rebuilt[4], rebuilt[5])
-
-            B = -torch.autograd.grad(phi, x_inp, grad_outputs=torch.ones_like(phi), create_graph=True)[0]
-
-            err = ((B - y_fixed) ** 2).clamp(max=1e4)
-            data_term = err.sum() / (2 * SIGMA_HMC_BEAMM)
-            prior_term = 0.5 * (((params - prior_mean_snap) ** 2) / (prior_var_snap + 1e-6)).sum()
-
-            return data_term + prior_term
-
-        return neg_log_post
-
-    def nuts_refresh(self, xd_all: torch.Tensor, yd_all: torch.Tensor):
-        """
-        The refresh of the weighted posterior in the case of particle degeneracy. This method uses the No-U-Turn Sampler (NUTS)
-        to generate new particles from the posterior distribution defined by the current data (xd_all, yd_all) and the prior.
-        It initializes the sampler using the mean and spread of the current particles, runs the NUTS algorithm to generate new
-        samples, and replaces the current particles with the new ones.
-
-        :param xd_all: [N,3] tensor of input positions (x,y,z)
-        :param yd_all: [N,3] tensor of observed magnetic field vectors (Bx,By,Bz)
-
-        :return: Updates self.particles with the new samples from the posterior distribution.
-        """
-        if self.particles is None:
-            return
-        self.update_prior(xd_all, yd_all)
-        TARGET_N = NUTS_SAMPLES_BEAMM - NUTS_BURN_BEAMM
-        neg_log_post = self._make_neg_log_post(xd_all, yd_all)
-
-        base = self.particles.mean(0)
-        spread = self.particles.std(0).clamp(min=1e-3)
-        init = (base + spread * torch.randn_like(base)).requires_grad_(True)
-
-        burn = NUTS_BURN_BEAMM
-        samples = hamiltorch.sample(
-            log_prob_func=lambda p: -neg_log_post(p),
-            params_init=init,
-            num_samples=TARGET_N + burn,
-            step_size=NUTS_STEP_REFRESH,
-            num_steps_per_sample=NUTS_STEPS_PER_SAMPLE_BEAMM,
-            burn=burn,
-            sampler=hamiltorch.Sampler.HMC_NUTS,
-            desired_accept_rate=NUTS_ACCEPT_BEAMM,
-            integrator=hamiltorch.Integrator.IMPLICIT,
-        )
-
-        new_particles = torch.stack(samples[burn:]).detach()
-        valid = ~torch.isnan(new_particles).any(dim=1)
-
-        if valid.sum() < 5:
-            warnings.warn("WARNING: nuts_refresh too few valid particles — keeping old")
-            return
-        clean = new_particles[valid]
-
-        if len(clean) < TARGET_N:
-            pad_idx = torch.randint(0, len(clean), (TARGET_N - len(clean),))
-            clean = torch.cat([clean, clean[pad_idx]], dim=0)
-
-        self.particles = clean
-        self.log_weights = torch.zeros(len(self.particles), device=self.device)
-
-    def cold_start(self, xd_all: torch.Tensor, yd_all: torch.Tensor):
-        """
-        Cold start the particle set using NUTS sampling from the posterior defined by the current data (xd_all, yd_all) and the prior.
-        This method initializes the sampler using the prior mean, runs the NUTS algorithm to generate new samples, and sets the particles to the new samples. If the sampling fails to produce enough valid
-        samples, it falls back to using the prior mean with added noise.
-
-        :param xd_all: [N,3] tensor of input positions (x,y,z)
-        :param yd_all: [N,3] tensor of observed magnetic field vectors (Bx,By,Bz)
-
-        :return: Updates self.particles with the new samples from the posterior distribution.
-        """
-        assert self.prior_mean is not None, "update_prior() must run before cold_start()"
-
-        neg_log_post = self._make_neg_log_post(xd_all, yd_all)
-
-        init = self.prior_mean.clone().detach().requires_grad_(True)
-
-        samples = hamiltorch.sample(
-            log_prob_func=lambda p: -neg_log_post(p),
-            params_init=init,
-            num_samples=NUTS_SAMPLES_BEAMM,
-            step_size=NUTS_STEP_BEAMM,
-            num_steps_per_sample=NUTS_STEPS_PER_SAMPLE_BEAMM,
-            burn=NUTS_BURN_BEAMM,
-            sampler=hamiltorch.Sampler.HMC_NUTS,
-            desired_accept_rate=NUTS_ACCEPT_BEAMM,
-            integrator=hamiltorch.Integrator.IMPLICIT,
-        )
-
-        TARGET_N = NUTS_SAMPLES_BEAMM - NUTS_BURN_BEAMM
-
-        clean = torch.stack(samples[NUTS_BURN_BEAMM:]).detach()
-        valid = ~torch.isnan(clean).any(dim=1)
-
-        if valid.sum() < 5:
-            warnings.warn("WARNING: cold start fallback to prior mean + noise")
-            clean = self.prior_mean.unsqueeze(0) + 0.01 * torch.randn(
-                TARGET_N, self.prior_mean.numel(), device=self.device
-            )
-        else:
-            clean = clean[valid]
-            if len(clean) < TARGET_N:
-                pad_idx = torch.randint(0, len(clean), (TARGET_N - len(clean),))
-                clean = torch.cat([clean, clean[pad_idx]], dim=0)
-
-        self.particles = clean
-        self.log_weights = torch.zeros(len(clean), device=self.device)
-
-    def update_and_predict(
-        self, xd_all: torch.Tensor, yd_all: torch.Tensor, xd_new: torch.Tensor, yd_new: torch.Tensor, xtd: torch.Tensor
-    ) -> tuple[np.ndarray, np.ndarray, float]:
-        """
-        Update the particle set with new data and make predictions at new locations.
-
-        **NOTE**: The method returns the mean and std of the magnetic field as numpy arrays,
-        not torch tensors. This is to avoid issues with GPU memory management and to ensure
-        compatibility with downstream code that may expect numpy arrays.
-
-        :param xd_all: [N,3] tensor of all input positions (x,y,z) seen so far
-        :param yd_all: [N,3] tensor of all observed magnetic field vectors (Bx,By,Bz) seen so far
-        :param xd_new: [M,3] tensor of new input positions (x,y,z) to update the model with
-        :param yd_new: [M,3] tensor of new observed magnetic field vectors (Bx,By,Bz) to update the model with
-        :param xtd: [K,3] tensor of target positions (x,y,z) where predictions are desired
-
-        :return mean: [K,3] array of predicted mean magnetic field vectors at xtd
-        :return std: [K,3] array of predicted standard deviation of magnetic field vectors at xtd
-        :return neff: float, effective number of particles after the update
-        """
-        if self.particles is None:
-            warnings.warn("BEAMM cold start")
-            self.update_prior(xd_all, yd_all)
-            self.cold_start(xd_all, yd_all)
-
-            neff = self.particles.shape[0]
-
-        else:
-            if xd_new.shape[0] > 0:
-                # Reset weights to score only this batch's incremental likelihood
-                self.log_weights = torch.zeros_like(self.log_weights)
-                self.importance_reweight(xd_new, yd_new)
-
-            neff = self.compute_neff()
-
-            if neff < N_EFF_THRESHOLD * len(self.particles):
-                self.resample()
-                self.nuts_refresh(xd_all, yd_all)
-
-        w = torch.softmax(self.log_weights, dim=0)
-        model_eval = ScalarPotNet(HIDDEN).to(self.device)
-
-        preds = []
-        for p in self.particles:
-            _load_params(model_eval, p)
-            preds.append(_grad_phi(model_eval, xtd))
-
-        preds = torch.stack(preds)
-        mean = (w.view(-1, 1, 1) * preds).sum(0)
-        var = (w.view(-1, 1, 1) * (preds - mean.unsqueeze(0)) ** 2).sum(0)
-
-        std = (var).sqrt()
-
-        return mean.cpu().numpy(), std.cpu().numpy(), neff
+        return fast.curl_residual(self.particles, self.norm.x(Xt), len(self.particles), HIDDEN, n_points)
